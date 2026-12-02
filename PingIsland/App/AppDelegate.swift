@@ -226,12 +226,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 封顶 1 秒：applicationWillTerminate 是同步回调，不能让一次本地
         // 统计的落盘（正常是几毫秒的原子写）无限期卡住退出；超过 1 秒说明
         // 磁盘异常，宁可丢这一段统计也要按时退出。
-        let usageFlushed = DispatchSemaphore(value: 0)
-        Task.detached(priority: .utility) {
-            await AgentUsageStore.shared.flushNow()
-            usageFlushed.signal()
+        //
+        // 测试宿主跳过：XCTest 进程的用量不该在宿主退出时写进真实的
+        // agent-usage.json，也不该为它多等这 1 秒。
+        if !launchConfiguration.isRunningTests {
+            let usageFlushed = DispatchSemaphore(value: 0)
+            Task.detached(priority: .utility) {
+                await AgentUsageStore.shared.flushNow()
+                usageFlushed.signal()
+            }
+            _ = usageFlushed.wait(timeout: .now() + 1)
         }
-        _ = usageFlushed.wait(timeout: .now() + 1)
         NotificationCenter.default.removeObserver(
             self,
             name: NSApplication.didBecomeActiveNotification,

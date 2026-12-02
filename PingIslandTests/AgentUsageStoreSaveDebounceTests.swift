@@ -120,6 +120,63 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
         XCTAssertEqual(toolUseCount(in: document, tool: "Edit"), 30, "30 次工具调用全部计入")
     }
 
+    // ── 退出前落盘：待写改动立刻写一次，而且只写一次 ──────────────
+
+    func testFlushNowPersistsPendingChangesOnce() async throws {
+        let recorder = PersistRecorder()
+        let fileURL = try makeUsageFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let store = makeStore(fileURL: fileURL, recorder: recorder)
+
+        await store.recordHookEvent(makeHookEvent(sessionID: "flush", toolUseID: "flush-tool"))
+        await store.flushNow()
+
+        XCTAssertEqual(recorder.count, 1, "flushNow 必须把防抖窗口内的改动立刻落盘")
+        XCTAssertEqual(
+            recordedSessionIDs(in: recorder.lastDocument),
+            ["flush"],
+            "落盘的文档必须带着待写的会话"
+        )
+        XCTAssertEqual(recorder.recordedFileURLs, [fileURL], "必须写进自己的文件")
+
+        // 没有待写改动了：不能再写
+        await store.flushNow()
+        XCTAssertEqual(recorder.count, 1, "没有待写改动时 flushNow 不落盘")
+    }
+
+    // ── 退出前落盘后，被取消的防抖任务不得再写一次 ────────────────
+
+    func testFlushedPendingSaveDoesNotPersistAgain() async throws {
+        let recorder = PersistRecorder()
+        let fileURL = try makeUsageFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let store = makeStore(fileURL: fileURL, recorder: recorder)
+
+        await store.recordHookEvent(makeHookEvent(sessionID: "flush", toolUseID: "flush-tool"))
+        await store.flushNow()
+        XCTAssertEqual(recorder.count, 1)
+
+        // 等过原本的防抖窗口：被取消的那个任务必须真的放弃
+        try await Task.sleep(nanoseconds: settleNanoseconds)
+        XCTAssertEqual(recorder.count, 1, "flushNow 之后，被取消的防抖任务不得再次落盘")
+    }
+
+    // ── 落盘完成后必须清掉在途句柄：之后的 flushNow 不得重复写 ────
+
+    func testCompletedSaveClearsPendingHandle() async throws {
+        let recorder = PersistRecorder()
+        let fileURL = try makeUsageFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let store = makeStore(fileURL: fileURL, recorder: recorder)
+
+        await store.recordHookEvent(makeHookEvent(sessionID: "settled", toolUseID: "settled-tool"))
+        try await Task.sleep(nanoseconds: settleNanoseconds)
+        XCTAssertEqual(recorder.count, 1, "防抖到期后落盘一次")
+
+        await store.flushNow()
+        XCTAssertEqual(recorder.count, 1, "已落盘的改动不得被 flushNow 再写一遍")
+    }
+
     // ── 夹具 ────────────────────────────────────────────────────
 
     /// 落盘换成计数闭包的 store：fileURL 只用来验证「写进的是自己的文件」
