@@ -1,14 +1,20 @@
 name: Unsigned CI build
 
-# 临时通道：本机没有 Xcode 时，用 GitHub 托管的 macOS 机器编译、跑单测、出未签名包。
-# 只在 ci/* 分支的推送和手动触发时运行，不影响正式发布流程。
+# 构建通道：用 GitHub 托管的 macOS 机器编译、跑单测、出未签名包。
+# 推送到 main 或 ci/* 分支时自动运行，也可在 Actions 页面手动触发；
+# 不碰 v* tag 触发的正式发布工作流。
 on:
   push:
-    branches: ["ci/**"]
+    branches: ["main", "ci/**"]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# 同一分支只保留最新一次运行：连续推送时自动取消被顶替的那次
+concurrency:
+  group: ci-unsigned-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-and-package:
@@ -22,6 +28,16 @@ jobs:
           xcodebuild -version
           swift --version
           sw_vers
+      # Linux 桥接（Prototype）的测试。端到端与 socket 用例在无头机器上会挂，
+      # 取舍与上游 pr-checks.yml 相同。
+      - name: Bridge unit tests
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          swift test --package-path Prototype \
+            --skip IslandBridgeE2ETests \
+            --skip SocketServerTests \
+            2>&1 | tee bridge-tests.log | tail -n 30
       - name: Targeted unit tests (T32 and neighbours)
         run: |
           set -o pipefail
@@ -51,6 +67,9 @@ jobs:
         run: |
           {
             echo "## Test summary"
+            if [ -f bridge-tests.log ]; then
+              echo "- \`bridge-tests.log\`: $(grep -a -E 'Test run with|Executed [0-9]+ tests' bridge-tests.log | tail -n 2 | tr '\n' ' ')"
+            fi
             for log in targeted-tests.log full-tests.log; do
               [ -f "$log" ] || continue
               passed=$(grep -a -c -E "^Test case '[^']+' passed on " "$log" || true)
@@ -66,6 +85,7 @@ jobs:
           name: ping-island-unsigned-ci
           retention-days: 3
           path: |
+            bridge-tests.log
             targeted-tests.log
             full-tests.log
             package.log

@@ -22,7 +22,7 @@ description: Use when 改动 ping-island 功能后需要完整发布——重打
 | 6 | 本机部署刷新 | `~/.ping-island/bin/PingIslandBridge` | `file` 断言 statically linked |
 | 7 | 用户收尾清单 | 输出给用户的提示 | — |
 
-**硬约束**：全程禁 `git commit / branch / push`（发布只打 tag 与上传资产，不动分支）；大文件操作一律走 `$HOME` 勿走 `/tmp`（见坑位表 #3）。构建机没有 Xcode 时，第 1 步改走附录 A 的云端出包——那是本约束的唯一例外（它必须先把代码 push 到 `ci/*` 分支）。唯一例外是附录 A 的云端出包通道：它必须先把代码 push 到 `ci/*` 分支才能触发。
+**硬约束**：发布步骤本身禁 `git commit / branch / push`（只打 tag 与上传资产，不动分支）；代码的提交与推送只在用户要求的开发步骤里做，推送 `main` 会自动触发 GitHub Actions 构建（附录 A）。大文件操作一律走 `$HOME` 勿走 `/tmp`（见坑位表 #3）。
 
 ---
 
@@ -57,6 +57,8 @@ find ~/.swiftpm/swift-sdks -path "*musl-1.2.5.sdk/*/usr/lib/libsqlite3.a" | wc -
 任一项缺失 → 按 `references/toolchain-setup.md` 自建环境后再继续。内存紧张（<4G 可用）时构建命令保持 `--jobs 4` 防 OOM。
 
 ## 第 1 步：Mac DMG（构建机出包）
+
+2026-12-02 起优先走 GitHub Actions：代码推送到 `main` 后自动测试并出包，取产物后直接跳到第 2 步（做法见附录 A）。下面是构建机路径，仅在构建机装好 Xcode 时使用。
 
 ⚠️ **构建机源码树是单写者串行资源**：`rsync --delete` 时刻必须互斥，若有其他任务正持机器，等它让出。
 
@@ -267,26 +269,26 @@ Mac 侧可选防回退 override（App 优先取此文件，跳过 release 下载
 3. 远端 Linux 机器若已装旧 bridge：新版经 release URL 自动下载校验后替换；若 checksum 恰与旧版一致会跳过（罕见，仅同源重编时），必要时手动重装远端 hook；
 4. 真机验收：点击会话列表项，确认跳转/识别行为符合本次发布预期。
 
-## 附录 A：构建机没有 Xcode 时的云端出包（2026-12-02 首战 v0.33.11）
+## 附录 A：云端构建与出包（GitHub Actions，2026-12-02 起为默认通道）
 
-Xcode 只能登录 Apple ID 后从 App Store 或开发者网站下载，sudo 装不了。构建机没有 Xcode 时，用仓库里的 `.github/workflows/ci-unsigned.yml` 在 GitHub 托管的 macOS 机器上编译、跑单测、出未签名包；它只在 `ci/**` 分支的 push 和手动触发时运行，不碰 `v*` tag 触发的正式工作流。
+代码推送到 `main`（或 `ci/**` 分支）时，仓库里的 `.github/workflows/ci-unsigned.yml` 会自动在 GitHub 托管的 macOS 机器上跑 bridge 测试与 `PingIslandTests`，再调用 `./scripts/package-unsigned.sh` 出未签名包。公开仓库免费，通常不排队，一次 3–9 分钟。它不碰 `v*` tag 触发的正式工作流，也**不会自己发版**：tag 与上传仍按第 4 步手动做。Xcode 只能登录 Apple ID 后安装，sudo 装不了；构建机没装 Xcode 时用本附录，装好了也可以继续用第 1 步。
 
 ```bash
 REPO=/home/ql/Development/Project/my-vibeisland/ping-island
-BRANCH=ci/<名字>            # 必须带 ci/ 前缀，否则工作流不触发
+BRANCH=main                 # ci/* 分支同样触发；同一分支只保留最新一次运行
 
-# ① 提交并推送（本附录是「禁 commit/push」硬约束的唯一例外；版本号已在 pbxproj 里改好）
-git -C "$REPO" switch -c "$BRANCH" && git -C "$REPO" add -A && git -C "$REPO" commit -m "<说明>"
-git -C "$REPO" push -u origin "$BRANCH"
+# ① 提交并推送到 GitHub（版本号已在 pbxproj 里改好）；推送即自动触发
+git -C "$REPO" push origin "$BRANCH"
 
-# ② 等 CI（约 9 分钟：定向单测 → PingIslandTests 全量 → 出包 → 上传产物）
-gh run list -R QianLongGit/ping-island -b "$BRANCH" -L 1 --json status,conclusion,databaseId
+# ② 等 CI（bridge 测试 → 定向单测 → PingIslandTests 全量 → 出包 → 上传产物）
+gh run list -R QianLongGit/ping-island -b "$BRANCH" -L 1 --json status,conclusion,databaseId,headSha
 gh api repos/QianLongGit/ping-island/actions/runs/<runId>/jobs --jq '.jobs[].steps[] | .name + " → " + .conclusion'
+# 运行页底部的 Summary 有各日志的通过 / 失败 / 跳过数
 
 # ③ 下载产物到 $HOME（保留 3 天；经代理只有约 35KB/s，30MB 要 15 分钟，CI 一完成就接着下）
-mkdir -p ~/pi-ci/<名字> && gh run download <runId> -R QianLongGit/ping-island \
-  -n ping-island-unsigned-ci -D ~/pi-ci/<名字>
-# 得到 targeted-tests.log / full-tests.log / package.log / releases/unsigned/PingIsland-$VER-release-unsigned.{dmg,zip}
+mkdir -p ~/pi-ci/<runId> && gh run download <runId> -R QianLongGit/ping-island \
+  -n ping-island-unsigned-ci -D ~/pi-ci/<runId>
+# 得到 bridge-tests.log / targeted-tests.log / full-tests.log / package.log / releases/unsigned/PingIsland-$VER-release-unsigned.{dmg,zip}
 ```
 
 验证点（第 1 步的替代，在 Linux 上就能做）：
