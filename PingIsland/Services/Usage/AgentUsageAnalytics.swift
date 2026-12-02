@@ -1244,8 +1244,8 @@ actor AgentUsageStore {
 
     /// 把文档编码落盘：prettyPrinted + sortedKeys + 原子写
     ///
-    /// fileprivate 而不是 internal：它要被同文件 init 的默认参数引用
-    /// （private 过不了默认参数的访问检查），但没有理由暴露给整个模块。
+    /// fileprivate 而不是 internal：只给同文件 init 的默认参数闭包用，
+    /// 没有理由暴露给整个模块。
     fileprivate nonisolated static func save(_ document: AgentUsageDocument, to fileURL: URL) {
         do {
             try FileManager.default.createDirectory(

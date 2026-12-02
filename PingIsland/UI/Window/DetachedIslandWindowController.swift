@@ -280,9 +280,8 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
         pointerLocationPublisher: AnyPublisher<CGPoint, Never>? = nil,
         delayedWorkScheduler: DetachedIslandDelayedWorkScheduling? = nil,
         // ── T32：穿透态指针探测的实时位置来源 ──────────────────────
-        // 闭包类型必须显式带 @MainActor：默认参数在非隔离上下文里求值，
-        // 裸 () -> CGPoint? 的闭包体调不到 MainActor 隔离的
-        // NSEvent.mouseLocation。
+        // 闭包类型必须显式带 @MainActor：裸 () -> CGPoint? 的闭包体里
+        // 调不到 MainActor 隔离的 NSEvent.mouseLocation，默认值会编译失败。
         livePointerLocation: @escaping @MainActor () -> CGPoint? = { NSEvent.mouseLocation }
     ) {
         self.viewModel = viewModel

@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
+          uname -m
           xcodebuild -version
           swift --version
           sw_vers
@@ -43,6 +44,21 @@ jobs:
           ./scripts/package-unsigned.sh 2>&1 | tee package.log | tail -n 30
           ls -la releases/unsigned
           shasum -a 256 releases/unsigned/*
+      # 把测试计数写进运行摘要页：Xcode 26 的日志没有 Executed N tests 行，按用例行数
+      - name: Test summary
+        if: always()
+        continue-on-error: true
+        run: |
+          {
+            echo "## Test summary"
+            for log in targeted-tests.log full-tests.log; do
+              [ -f "$log" ] || continue
+              passed=$(grep -a -c -E "^Test case '[^']+' passed on " "$log" || true)
+              failed=$(grep -a -c -E "^Test case '[^']+' failed on " "$log" || true)
+              skipped=$(grep -a -c -E "^Test case '[^']+' skipped on " "$log" || true)
+              echo "- \`$log\`: passed=$passed failed=$failed skipped=$skipped"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4

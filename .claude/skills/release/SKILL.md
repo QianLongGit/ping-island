@@ -22,7 +22,7 @@ description: Use when 改动 ping-island 功能后需要完整发布——重打
 | 6 | 本机部署刷新 | `~/.ping-island/bin/PingIslandBridge` | `file` 断言 statically linked |
 | 7 | 用户收尾清单 | 输出给用户的提示 | — |
 
-**硬约束**：全程禁 `git commit / branch / push`（发布只打 tag 与上传资产，不动分支）；大文件操作一律走 `$HOME` 勿走 `/tmp`（见坑位表 #3）。
+**硬约束**：全程禁 `git commit / branch / push`（发布只打 tag 与上传资产，不动分支）；大文件操作一律走 `$HOME` 勿走 `/tmp`（见坑位表 #3）。构建机没有 Xcode 时，第 1 步改走附录 A 的云端出包——那是本约束的唯一例外（它必须先把代码 push 到 `ci/*` 分支）。唯一例外是附录 A 的云端出包通道：它必须先把代码 push 到 `ci/*` 分支才能触发。
 
 ---
 
@@ -40,8 +40,9 @@ rg -n "MARKETING_VERSION" "$REPO/PingIsland.xcodeproj/project.pbxproj"
 # ② gh 本机可用（构建机 token 已失效——一切 release 操作只在本机跑 gh）
 gh auth status && echo GH_OK
 
-# ③ 构建机免密
-ssh -p 10024 -o BatchMode=yes -o ConnectTimeout=5 dev@43.133.240.214 'echo SSH_OK'
+# ③ 构建机免密（2026-12-02 重装系统后用户名是 admin，可免密 sudo；Xcode 由用户自己装）
+ssh -p 10024 -o BatchMode=yes -o ConnectTimeout=5 admin@43.133.240.214 'echo SSH_OK && xcodebuild -version'
+# 连不上或没有 Xcode：不要探测、不要等（用户裁定），改走附录 A 的云端出包
 
 # ④ 本机 Swift 工具链 + 静态 SDK + sqlite 注入件
 ~/.local/opt/swift/usr/bin/swift --version          # 预期 Swift 6.1 RELEASE
@@ -64,16 +65,16 @@ REPO=/home/ql/Development/Project/my-vibeisland/ping-island
 
 # ① 同步源码（排除 .git/build/DerivedData，不依赖 git 状态）
 rsync -az --delete --exclude .git --exclude build --exclude DerivedData \
-  -e "ssh -p 10024" "$REPO/" dev@43.133.240.214:Development/ping-island/
+  -e "ssh -p 10024" "$REPO/" admin@43.133.240.214:Development/ping-island/
 
 # ② 出包（约 3 分钟）
-ssh -p 10024 dev@43.133.240.214 'cd ~/Development/ping-island && ./scripts/package-unsigned.sh'
+ssh -p 10024 admin@43.133.240.214 'cd ~/Development/ping-island && ./scripts/package-unsigned.sh'
 # 预期 EXIT_0。⚠️ styled DMG 的 AppleScript 在无头 SSH 下报 -1712 并自动降级 plain DMG——正常，非失败
 
 # ③ 拉回本机并记录 sha256（放 $HOME，勿放 /tmp）
 mkdir -p ~/pi-release-assets && scp -P 10024 \
-  "dev@43.133.240.214:Development/ping-island/releases/unsigned/PingIsland-$VER-release-unsigned.dmg" \
-  "dev@43.133.240.214:Development/ping-island/releases/unsigned/PingIsland-$VER-release-unsigned.zip" \
+  "admin@43.133.240.214:Development/ping-island/releases/unsigned/PingIsland-$VER-release-unsigned.dmg" \
+  "admin@43.133.240.214:Development/ping-island/releases/unsigned/PingIsland-$VER-release-unsigned.zip" \
   ~/pi-release-assets/
 sha256sum ~/pi-release-assets/PingIsland-$VER-release-unsigned.dmg ~/pi-release-assets/PingIsland-$VER-release-unsigned.zip
 ```
@@ -266,6 +267,38 @@ Mac 侧可选防回退 override（App 优先取此文件，跳过 release 下载
 3. 远端 Linux 机器若已装旧 bridge：新版经 release URL 自动下载校验后替换；若 checksum 恰与旧版一致会跳过（罕见，仅同源重编时），必要时手动重装远端 hook；
 4. 真机验收：点击会话列表项，确认跳转/识别行为符合本次发布预期。
 
+## 附录 A：构建机没有 Xcode 时的云端出包（2026-12-02 首战 v0.33.11）
+
+Xcode 只能登录 Apple ID 后从 App Store 或开发者网站下载，sudo 装不了。构建机没有 Xcode 时，用仓库里的 `.github/workflows/ci-unsigned.yml` 在 GitHub 托管的 macOS 机器上编译、跑单测、出未签名包；它只在 `ci/**` 分支的 push 和手动触发时运行，不碰 `v*` tag 触发的正式工作流。
+
+```bash
+REPO=/home/ql/Development/Project/my-vibeisland/ping-island
+BRANCH=ci/<名字>            # 必须带 ci/ 前缀，否则工作流不触发
+
+# ① 提交并推送（本附录是「禁 commit/push」硬约束的唯一例外；版本号已在 pbxproj 里改好）
+git -C "$REPO" switch -c "$BRANCH" && git -C "$REPO" add -A && git -C "$REPO" commit -m "<说明>"
+git -C "$REPO" push -u origin "$BRANCH"
+
+# ② 等 CI（约 9 分钟：定向单测 → PingIslandTests 全量 → 出包 → 上传产物）
+gh run list -R QianLongGit/ping-island -b "$BRANCH" -L 1 --json status,conclusion,databaseId
+gh api repos/QianLongGit/ping-island/actions/runs/<runId>/jobs --jq '.jobs[].steps[] | .name + " → " + .conclusion'
+
+# ③ 下载产物到 $HOME（保留 3 天；经代理只有约 35KB/s，30MB 要 15 分钟，CI 一完成就接着下）
+mkdir -p ~/pi-ci/<名字> && gh run download <runId> -R QianLongGit/ping-island \
+  -n ping-island-unsigned-ci -D ~/pi-ci/<名字>
+# 得到 targeted-tests.log / full-tests.log / package.log / releases/unsigned/PingIsland-$VER-release-unsigned.{dmg,zip}
+```
+
+验证点（第 1 步的替代，在 Linux 上就能做）：
+
+- 测试：`grep -a -c -E "^Test case '[^']+' passed on " full-tests.log`（Xcode 26 的日志没有 `Executed N tests` 行；同一写法数 `failed` / `skipped`）。
+- 架构：`file "…/Ping Island.app/Contents/MacOS/"*`，四个 Mach-O 都必须是 arm64（2026-12-02 时 `macos-latest` 是 arm64 机器、Xcode 26.6）。
+- 版本：`Info.plist` 的 `CFBundleShortVersionString` = `$VER`。
+- 改动确实进了包：在 **`Ping Island.debug.dylib`** 里 `grep -a -c` 本次改动的标记串（坑位 #13）。
+- 完整性：解包后与上一版 zip 做文件清单 `diff`，应逐项一致。
+
+发版：把 DMG/zip 拷进 `~/pi-release-assets/`，第 2–7 步照旧；**tag 必须打在 CI 验证过的那个提交上**（文档类修正放进发版后的提交，不要重打 tag）。
+
 ## 常见错误速查表
 
 | # | 症状 | 根因 | 解法 |
@@ -282,6 +315,9 @@ Mac 侧可选防回退 override（App 优先取此文件，跳过 release 下载
 | 10 | 不同记录里同一资产 sha256 不一致 | 中间产物过时（旧动态版曾被误打包） | 以最终上传集为唯一事实源，重算 `sha256sum`（第 3 步） |
 | 11 | 用户装了新 DMG 但新环境变量不生效 | hook 模板无指纹不自动重装 | 收尾清单第 2 条：设置里手动重装 hook（第 7 步） |
 | 12 | 冒烟时 bridge 报 `BridgeError error 0`、listener 零连接 | 缺 `--source <provider>` 参数（error 0=invalidArguments，非连接错误） | 命令补 `--source claude`（第 5 步命令已含） |
+| 13 | CI 产物里查标记串 0 命中，以为修复没进包 | 查的是 `Contents/MacOS/Ping Island`——几十 KB 的壳；App 代码在 `Ping Island.debug.dylib` | 到 `Ping Island.debug.dylib` 里查（附录 A） |
+| 14 | CI 日志里找不到 `Executed N tests` | Xcode 26 的 xcodebuild 输出格式变了 | 数 `Test case '…' passed on` 行（附录 A） |
+| 15 | tag 推上去后 `release-packages.yml` 是红的 | 上游的正式发布工作流依赖签名 secrets，本仓库没有 | 历次版本都如此，忽略；人工上传的 6 个资产才是发布内容 |
 
 ## 交叉引用
 
