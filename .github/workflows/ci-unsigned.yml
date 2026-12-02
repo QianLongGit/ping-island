@@ -1,0 +1,56 @@
+name: Unsigned CI build
+
+# 临时通道：本机没有 Xcode 时，用 GitHub 托管的 macOS 机器编译、跑单测、出未签名包。
+# 只在 ci/* 分支的推送和手动触发时运行，不影响正式发布流程。
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          sw_vers
+      - name: Targeted unit tests (T32 and neighbours)
+        run: |
+          set -o pipefail
+          xcodebuild test -project PingIsland.xcodeproj -scheme PingIsland -configuration Debug CODE_SIGNING_ALLOWED=NO \
+            -only-testing:PingIslandTests/AgentUsageStoreSaveDebounceTests \
+            -only-testing:PingIslandTests/DetachedIslandWindowControllerTests \
+            -only-testing:PingIslandTests/DetachedIslandMouseRoutingTests \
+            -only-testing:PingIslandTests/DetachedIslandPetHoverTriggerTests \
+            -only-testing:PingIslandTests/IslandTextFieldTests \
+            -only-testing:PingIslandTests/ChatInputAutoFocusPolicyTests \
+            2>&1 | tee targeted-tests.log | tail -n 60
+      - name: Full app unit tests
+        run: |
+          set -o pipefail
+          xcodebuild test -project PingIsland.xcodeproj -scheme PingIsland -configuration Debug CODE_SIGNING_ALLOWED=NO \
+            -only-testing:PingIslandTests \
+            2>&1 | tee full-tests.log | tail -n 60
+      - name: Package unsigned DMG
+        run: |
+          ./scripts/package-unsigned.sh 2>&1 | tee package.log | tail -n 30
+          ls -la releases/unsigned
+          shasum -a 256 releases/unsigned/*
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ping-island-unsigned-ci
+          retention-days: 3
+          path: |
+            targeted-tests.log
+            full-tests.log
+            package.log
+            releases/unsigned/*

@@ -219,6 +219,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             await TelemetryService.shared.stop()
         }
+        // ── T32 D5：退出前把待写的用量落盘 ──────────────────────────
+        // 用量存盘是 0.5s 防抖：最后一次事件之后的 500ms 内进程直接退出，
+        // 这段增量就丢了。这里等它写完再放行终止。
+        //
+        // 封顶 1 秒：applicationWillTerminate 是同步回调，不能让一次本地
+        // 统计的落盘（正常是几毫秒的原子写）无限期卡住退出；超过 1 秒说明
+        // 磁盘异常，宁可丢这一段统计也要按时退出。
+        let usageFlushed = DispatchSemaphore(value: 0)
+        Task.detached(priority: .utility) {
+            await AgentUsageStore.shared.flushNow()
+            usageFlushed.signal()
+        }
+        _ = usageFlushed.wait(timeout: .now() + 1)
         NotificationCenter.default.removeObserver(
             self,
             name: NSApplication.didBecomeActiveNotification,

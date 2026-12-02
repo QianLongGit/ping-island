@@ -2421,21 +2421,31 @@ final class DetachedIslandWindowControllerTests: XCTestCase {
     // ══════════════════════════════════════════════════════════════
 
     /// 构造带可注入指针与时钟的控制器，并走完 present + 交互抑制窗
+    ///
+    /// livePointerLocation 不注入时，实时位置与指针流保持一致：T32 起
+    /// 穿透态会定时探测实时指针，既有用例推进手动时钟时不能把测试机
+    /// 的真实鼠标位置（NSEvent.mouseLocation）读进本该可控的路由判定。
     private func makeRoutedController(
         sessions: [SessionState],
         pointer: CurrentValueSubject<CGPoint, Never>,
-        scheduler: ManualDelayedWorkScheduler
+        scheduler: ManualDelayedWorkScheduler,
+        livePointerLocation: (@MainActor () -> CGPoint?)? = nil
     ) -> DetachedIslandWindowController {
         let viewModel = makeViewModel()
         let sessionMonitor = makeSessionMonitor()
         sessionMonitor.instances = sessions
 
+        var resolvedLivePointerLocation: @MainActor () -> CGPoint? = { pointer.value }
+        if let livePointerLocation {
+            resolvedLivePointerLocation = livePointerLocation
+        }
         let controller = DetachedIslandWindowController(
             viewModel: viewModel,
             sessionMonitor: sessionMonitor,
             onClose: {},
             pointerLocationPublisher: pointer.eraseToAnyPublisher(),
-            delayedWorkScheduler: scheduler
+            delayedWorkScheduler: scheduler,
+            livePointerLocation: resolvedLivePointerLocation
         )
         controller.present(atPetAnchor: CGPoint(x: 1200, y: 220), activatesApplication: false)
         controller.activateInteraction()
@@ -2797,6 +2807,212 @@ final class DetachedIslandWindowControllerTests: XCTestCase {
         wait(for: [bubblePresented], timeout: 1.0)
     }
 
+    // ══════════════════════════════════════════════════════════════
+    // MARK: - T32 穿透态指针探测 + 悬停驻留去重
+    //
+    // 根因：窗口进入穿透态后收不到本地鼠标事件，指针缓存只能靠全局
+    // mouseMoved 流刷新；前台 App（终端）不投递 mouseMoved 时缓存永远
+    // 停在远处，气泡收起后宠物就再也点不动。这里用可控的实时指针替身
+    // + 手动时钟复现「缓存停在远处、用户把鼠标移回宠物」这一幕。
+    // ══════════════════════════════════════════════════════════════
+
+    /// E1 / E2 共用的前置：自动气泡出现又收起，指针缓存全程停在远处
+    ///
+    /// 返回时窗口处于穿透态；onPet 是宠物可见形象的中心。
+    private func makePassThroughPetAfterAutomaticBubble(
+        pointer: CurrentValueSubject<CGPoint, Never>,
+        scheduler: ManualDelayedWorkScheduler,
+        liveLocation: StubLivePointerLocation,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> (controller: DetachedIslandWindowController, window: NSWindow, onPet: CGPoint) {
+        let controller = makeRoutedController(
+            sessions: [makeSession(id: "active", phase: .processing)],
+            pointer: pointer,
+            scheduler: scheduler,
+            livePointerLocation: liveLocation.closure
+        )
+        let window = try XCTUnwrap(controller.window, file: file, line: line)
+        let petVisibleFrame = try XCTUnwrap(
+            controller.petVisibleScreenFrameForTesting,
+            file: file,
+            line: line
+        )
+        let onPet = CGPoint(x: petVisibleFrame.midX, y: petVisibleFrame.midY)
+
+        // 自动气泡走 T30 的 applyBubbleStateChange(source: .automatic)
+        controller.presentHoverBubbleForTesting()
+        controller.hideBubbleForTesting()
+        XCTAssertTrue(
+            window.ignoresMouseEvents,
+            "气泡收起后缓存位置仍在远处：窗口处于穿透态",
+            file: file,
+            line: line
+        )
+
+        return (controller, window, onPet)
+    }
+
+    func testStalePointerDoesNotStrandPetAfterAutomaticBubbleHides() throws {
+        let pointer = CurrentValueSubject<CGPoint, Never>(farAwayPointerLocation)
+        let scheduler = ManualDelayedWorkScheduler()
+        let liveLocation = StubLivePointerLocation()
+        let scenario = try makePassThroughPetAfterAutomaticBubble(
+            pointer: pointer,
+            scheduler: scheduler,
+            liveLocation: liveLocation
+        )
+        defer { scenario.controller.dismiss() }
+
+        // 指针确实还在远处：探测读到远处，不该误翻转
+        liveLocation.location = farAwayPointerLocation
+        scheduler.advance(by: 0.05)
+        XCTAssertTrue(scenario.window.ignoresMouseEvents, "指针确实在远处：穿透态保持不变")
+
+        // 用户把鼠标移回宠物。前台 App 不投递全局 mouseMoved，指针流
+        // 不会再有新值——只有实时位置知道这件事。
+        liveLocation.location = scenario.onPet
+        scheduler.advance(by: 0.05)
+        XCTAssertFalse(
+            scenario.window.ignoresMouseEvents,
+            "穿透态必须自己探测到指针已回到宠物上，不能靠可能被饿死的指针流"
+        )
+    }
+
+    func testPointerProbeStopsOnceWindowAcceptsMouse() throws {
+        let pointer = CurrentValueSubject<CGPoint, Never>(farAwayPointerLocation)
+        let scheduler = ManualDelayedWorkScheduler()
+        let liveLocation = StubLivePointerLocation()
+        let scenario = try makePassThroughPetAfterAutomaticBubble(
+            pointer: pointer,
+            scheduler: scheduler,
+            liveLocation: liveLocation
+        )
+        defer { scenario.controller.dismiss() }
+
+        // 接 E1：探测发现指针回到宠物上，窗口恢复接受鼠标
+        liveLocation.location = scenario.onPet
+        scheduler.advance(by: 0.05)
+        XCTAssertFalse(scenario.window.ignoresMouseEvents, "前置：探测已让窗口恢复接受鼠标")
+
+        XCTAssertFalse(scenario.controller.isPointerProbeActiveForTesting, "窗口已接受鼠标：探测必须停")
+
+        // 继续推进时间：不再读实时指针位置，调度器里也不留探测任务
+        let probesSoFar = liveLocation.callCount
+        scheduler.advance(by: 1.0)
+        XCTAssertEqual(liveLocation.callCount, probesSoFar, "恢复接受鼠标后不得再读实时指针位置")
+        XCTAssertEqual(scheduler.pendingDelays, [], "调度器里不应留下探测任务")
+    }
+
+    func testPointerProbeToleratesMissingLiveLocation() throws {
+        let pointer = CurrentValueSubject<CGPoint, Never>(farAwayPointerLocation)
+        let scheduler = ManualDelayedWorkScheduler()
+        let liveLocation = StubLivePointerLocation()
+        let controller = makeRoutedController(
+            sessions: [makeSession(id: "active", phase: .processing)],
+            pointer: pointer,
+            scheduler: scheduler,
+            livePointerLocation: liveLocation.closure
+        )
+        defer { controller.dismiss() }
+        let window = try XCTUnwrap(controller.window)
+
+        // 交互抑制窗走完、指针缓存停在远处：窗口已处于穿透态，探测已在排
+        XCTAssertTrue(window.ignoresMouseEvents, "前置：窗口处于穿透态")
+        XCTAssertTrue(controller.isPointerProbeActiveForTesting, "前置：探测已在排")
+        XCTAssertEqual(liveLocation.callCount, 0, "前置：还没有推进过时钟")
+
+        // 推进 1 秒 = 20 个 tick。实时位置恒读不到（nil）：每个 tick
+        // 照常续约下一个，状态不变，也不会卡死或自旋。
+        for _ in 0..<20 {
+            scheduler.advance(by: 0.05)
+        }
+
+        XCTAssertTrue(window.ignoresMouseEvents, "读不到实时位置：穿透态保持不变")
+        XCTAssertTrue(controller.isPointerProbeActiveForTesting, "读不到实时位置：探测继续等下一次")
+        XCTAssertEqual(liveLocation.callCount, 20, "1 秒 20 个 tick（50ms 一个），不是自旋")
+        XCTAssertEqual(scheduler.pendingDelays.count, 1, "任何时刻只有一个探测 tick 在排")
+    }
+
+    func testPetHoverDwellIsScheduledOncePerEntry() throws {
+        let pointer = CurrentValueSubject<CGPoint, Never>(farAwayPointerLocation)
+        let scheduler = ManualDelayedWorkScheduler()
+        let controller = makeRoutedController(
+            sessions: [makeSession(id: "active", phase: .processing)],
+            pointer: pointer,
+            scheduler: scheduler
+        )
+        defer { controller.dismiss() }
+        let petVisibleFrame = try XCTUnwrap(controller.petVisibleScreenFrameForTesting)
+        pointer.send(CGPoint(x: petVisibleFrame.midX, y: petVisibleFrame.midY))
+
+        // 进入宠物一次，之后指针在可见形象内抖动 4 次：onContinuousHover
+        // 每次移动都以 true 重入，0.4s 内一共 5 次「进入宠物」回调。
+        controller.simulatePetHoverForTesting(true)
+        for _ in 0..<4 {
+            scheduler.advance(by: 0.1)
+            controller.simulatePetHoverForTesting(true)
+        }
+        XCTAssertEqual(
+            scheduler.pendingDelays,
+            [DetachedIslandPanelMetrics.petHoverActivationDelay],
+            "反复重入只应留下一个驻留任务"
+        )
+
+        // 自首次进入起满 0.65s（≥ 0.6s 驻留）：驻留没有被重排，预览必须已经弹出
+        scheduler.advance(by: 0.25)
+        XCTAssertEqual(
+            controller.renderedBubbleStateForTesting,
+            .hoverPreview,
+            "指针在宠物上抖动不该让 0.6s 驻留一再顺延"
+        )
+        XCTAssertTrue(controller.isBubbleVisibleForTesting)
+    }
+
+    func testPointerProbeSlowsDownAfterFastWindowAndPausesWhileSuspended() throws {
+        let pointer = CurrentValueSubject<CGPoint, Never>(farAwayPointerLocation)
+        let scheduler = ManualDelayedWorkScheduler()
+        let liveLocation = StubLivePointerLocation()
+        let controller = makeRoutedController(
+            sessions: [makeSession(id: "active", phase: .processing)],
+            pointer: pointer,
+            scheduler: scheduler,
+            livePointerLocation: liveLocation.closure
+        )
+        defer { controller.dismiss() }
+
+        // 头 2 秒：快档，每 50ms 一个 tick，共 40 个
+        XCTAssertEqual(scheduler.pendingDelays, [0.05], "刚进入穿透态：快档 50ms")
+        for _ in 0..<40 {
+            scheduler.advance(by: 0.05)
+        }
+        XCTAssertEqual(liveLocation.callCount, 40, "头 2 秒应恰好 40 个 tick")
+        XCTAssertEqual(scheduler.pendingDelays, [0.1], "快档窗口过后：降到 100ms")
+
+        // 之后每秒 10 个：半个间隔（50ms）过去不该有 tick，满 100ms 才有
+        scheduler.advance(by: 0.05)
+        XCTAssertEqual(liveLocation.callCount, 40, "慢档下只过了半个间隔，不应有 tick")
+        for _ in 0..<10 {
+            scheduler.advance(by: 0.1)
+        }
+        XCTAssertEqual(liveLocation.callCount, 50, "之后每秒 10 个 tick")
+
+        // 系统休眠：屏幕睡了没人悬停，不排 tick
+        controller.applyEnergyModeForTesting(.systemSuspended)
+        XCTAssertFalse(controller.isPointerProbeActiveForTesting, "systemSuspended：探测必须停")
+        XCTAssertEqual(scheduler.pendingDelays, [], "systemSuspended：调度器里不应留下探测")
+        let ticksBeforeSuspend = liveLocation.callCount
+        scheduler.advance(by: 1.0)
+        XCTAssertEqual(liveLocation.callCount, ticksBeforeSuspend, "systemSuspended 下推进 1 秒应 0 个 tick")
+
+        // 切回 active：探测重新起步，并回到快档
+        controller.applyEnergyModeForTesting(.active)
+        XCTAssertTrue(controller.isPointerProbeActiveForTesting, "离开 systemSuspended：探测应重新排上")
+        XCTAssertEqual(scheduler.pendingDelays, [0.05], "重新起步回到快档")
+        scheduler.advance(by: 0.05)
+        XCTAssertEqual(liveLocation.callCount, ticksBeforeSuspend + 1, "切回 active 后恢复探测")
+    }
+
     private func waitForBubbleHidden(
         _ controller: DetachedIslandWindowController,
         timeout: TimeInterval = 3.0,
@@ -2957,5 +3173,28 @@ final class DetachedIslandWindowControllerTests: XCTestCase {
             supportsSessionScope: false,
             metadata: [:]
         )
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════
+// MARK: - 实时指针位置测试替身（T32 · 穿透态指针探测）
+//
+// 生产读 NSEvent.mouseLocation；测试不能依赖真实鼠标——既不确定，也
+// 会把真实位置读进本该可控的路由判定。替身可切换返回值，并统计被
+// 探测的次数。
+// ═════════════════════════════════════════════════════════════════
+@MainActor
+private final class StubLivePointerLocation {
+    /// 实时位置；nil = 读不到
+    var location: CGPoint?
+    /// 被探测（读取）的次数
+    private(set) var callCount = 0
+
+    /// 注入给控制器的闭包
+    var closure: @MainActor () -> CGPoint? {
+        {
+            self.callCount += 1
+            return self.location
+        }
     }
 }

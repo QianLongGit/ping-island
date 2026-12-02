@@ -780,17 +780,34 @@ actor AgentUsageStore {
     private let fileURL: URL
     private let calendar: Calendar
     private let retentionDays: Int
+    // ── T32：存盘防抖的两个可注入依赖 ────────────────────────────
+    // 防抖窗口与落盘动作做成构造参数，测试才能把 500ms 缩成 50ms、把
+    // 「整份 JSON 落盘」换成计数闭包，直接断言到底写了几次。
+    /// 存盘防抖窗口（纳秒），默认 0.5s
+    private let saveDebounceNanoseconds: UInt64
+    /// 落盘动作（生产走 save(_:to:)）
+    private let persist: @Sendable (AgentUsageDocument, URL) -> Void
     private var document: AgentUsageDocument?
     private var pendingSaveTask: Task<Void, Never>?
+    /// 最新一次排出的存盘的 id：落盘完成后据此判断「排的就是我」
+    private var pendingSaveID: UUID?
 
     init(
         fileURL: URL = AgentUsageStore.defaultFileURL,
         calendar: Calendar = .current,
-        retentionDays: Int = 180
+        retentionDays: Int = 180,
+        saveDebounceNanoseconds: UInt64 = 500_000_000,
+        // 默认值用闭包包一层而不是直接写 AgentUsageStore.save：静态方法
+        // 引用转 @Sendable 函数值时，编译器会报 data-race 警告。
+        persist: @escaping @Sendable (AgentUsageDocument, URL) -> Void = {
+            AgentUsageStore.save($0, to: $1)
+        }
     ) {
         self.fileURL = fileURL
         self.calendar = calendar
         self.retentionDays = retentionDays
+        self.saveDebounceNanoseconds = saveDebounceNanoseconds
+        self.persist = persist
     }
 
     func recordHookEvent(_ event: HookEvent, resolvedSessionID: String? = nil, now: Date = Date()) async {
@@ -1086,8 +1103,34 @@ actor AgentUsageStore {
     func flush() async {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
+        pendingSaveID = nil
         guard let document else { return }
         Self.save(document, to: fileURL)
+    }
+
+    /// 退出前把待写的用量落盘（T32 D5）
+    ///
+    /// 防抖真正生效后多出一个新代价：最后一次 record 之后的 500ms 窗口里
+    /// 进程若直接退出，这段增量就丢了。
+    ///
+    /// `pendingSaveTask` 非 nil 即有未落盘改动：存盘任务跑完会由
+    /// markSaveFinished 把句柄清掉，所以「没有在排的存盘」就什么都不做。
+    func flushNow() {
+        guard let pendingSaveTask else { return }
+        pendingSaveTask.cancel()
+        self.pendingSaveTask = nil
+        pendingSaveID = nil
+        guard let document else { return }
+        persist(document, fileURL)
+    }
+
+    /// 一次存盘落盘完成：只有「排的就是我」才清句柄
+    ///
+    /// 期间若又来了新事件，已经排出了更新的存盘，那个句柄必须留着。
+    private func markSaveFinished(_ saveID: UUID) {
+        guard pendingSaveID == saveID else { return }
+        pendingSaveTask = nil
+        pendingSaveID = nil
     }
 
     nonisolated static func makeSnapshot(
@@ -1199,7 +1242,11 @@ actor AgentUsageStore {
         return document
     }
 
-    private nonisolated static func save(_ document: AgentUsageDocument, to fileURL: URL) {
+    /// 把文档编码落盘：prettyPrinted + sortedKeys + 原子写
+    ///
+    /// fileprivate 而不是 internal：它要被同文件 init 的默认参数引用
+    /// （private 过不了默认参数的访问检查），但没有理由暴露给整个模块。
+    fileprivate nonisolated static func save(_ document: AgentUsageDocument, to fileURL: URL) {
         do {
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
@@ -1214,14 +1261,35 @@ actor AgentUsageStore {
         }
     }
 
+    // ══════════════════════════════════════════════════════════════
+    // MARK: - 存盘防抖
+    //
+    // 每次 record* 都改内存文档并排一次「防抖后落盘」：窗口内再来事件
+    // 就取消上一个、重排一个，只有最后一个真正写盘。
+    //
+    // 取消必须真的放弃。此前写作 `try? await Task.sleep`，它把取消抛出
+    // 的错误吞掉后照常落盘——密集事件下每次都把整份文档重新编码写盘，
+    // 日常机 96 秒写盘 2.1GB 的调用栈就落在这里。
+    // ══════════════════════════════════════════════════════════════
     private func scheduleSave() {
         pendingSaveTask?.cancel()
         let fileURL = fileURL
         let document = document
+        let saveDebounceNanoseconds = saveDebounceNanoseconds
+        let persist = persist
+        let saveID = UUID()
+        pendingSaveID = saveID
         pendingSaveTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard let document else { return }
-            Self.save(document, to: fileURL)
+            // 取消 = 后面已排了更新的存盘，本次直接放弃。
+            // 不能用 try?：它会吞掉 Task.sleep 的取消错误，让取消形同虚设。
+            do {
+                try await Task.sleep(nanoseconds: saveDebounceNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let document else { return }
+            persist(document, fileURL)
+            await self.markSaveFinished(saveID)
         }
     }
 

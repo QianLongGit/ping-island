@@ -206,6 +206,13 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
     private let pointerLocationPublisher: AnyPublisher<CGPoint, Never>?
     /// 指针最近一次已知位置（AppKit 屏幕坐标）
     private var pointerLocation: CGPoint?
+    /// 实时指针位置来源（可注入，T32）：生产读 NSEvent.mouseLocation；
+    /// 测试注入固定值 / 序列 / 恒 nil
+    private let livePointerLocation: @MainActor () -> CGPoint?
+    /// 穿透态指针探测的在排 tick（nil = 当前没有探测，T32）
+    private var pointerProbeToken: DetachedIslandDelayedWorkToken?
+    /// 本轮探测（自进入穿透态起）已触发的 tick 数：决定当前处于快档还是慢档
+    private var pointerProbeTickCount = 0
     /// 当前气泡的展示来源（nil = 气泡隐藏）
     private var bubblePresentationSource: DetachedIslandBubblePresentationSource?
     /// 自动展示的面板是否已就绪（指针在面板内移动后才接受点击）
@@ -240,6 +247,14 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
     var hoverPreviewLeaveGraceDelay: TimeInterval = 1.5
     /// present / 拖拽后的交互抑制时长（期间窗口完全不接受鼠标）
     var interactionActivationDelay: TimeInterval = 0.12
+    /// 穿透态探测的快档间隔：进入穿透态后的头 2 秒每 50ms 读一次实时
+    /// 指针位置，覆盖「气泡刚消失、指针正往宠物走」（T32 F1）
+    var pointerProbeFastInterval: TimeInterval = 0.05
+    /// 穿透态探测的慢档间隔：快档窗口过后降到每 100ms 一次，指针长时间
+    /// 不在宠物上时不白耗电
+    var pointerProbeIdleInterval: TimeInterval = 0.1
+    /// 快档窗口时长（2s ÷ 50ms = 40 个 tick）
+    var pointerProbeFastWindow: TimeInterval = 2
     var completionNotificationDismissDelay: TimeInterval = 5
     private var activeCompletionNotification: SessionCompletionNotification? {
         didSet {
@@ -263,7 +278,12 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
             AutoOpenSuppressionPolicy.shouldSuppressAutoOpen(settings: AppSettings.shared)
         },
         pointerLocationPublisher: AnyPublisher<CGPoint, Never>? = nil,
-        delayedWorkScheduler: DetachedIslandDelayedWorkScheduling? = nil
+        delayedWorkScheduler: DetachedIslandDelayedWorkScheduling? = nil,
+        // ── T32：穿透态指针探测的实时位置来源 ──────────────────────
+        // 闭包类型必须显式带 @MainActor：默认参数在非隔离上下文里求值，
+        // 裸 () -> CGPoint? 的闭包体调不到 MainActor 隔离的
+        // NSEvent.mouseLocation。
+        livePointerLocation: @escaping @MainActor () -> CGPoint? = { NSEvent.mouseLocation }
     ) {
         self.viewModel = viewModel
         self.sessionMonitor = sessionMonitor
@@ -274,6 +294,7 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
         self.shouldSuppressAttentionAutoOpen = shouldSuppressAttentionAutoOpen
         self.pointerLocationPublisher = pointerLocationPublisher
         self.delayedWorkScheduler = delayedWorkScheduler ?? MainQueueDelayedWorkScheduler()
+        self.livePointerLocation = livePointerLocation
         self.lastAppliedLayout = Self.windowLayout(
             for: viewModel,
             sessionMonitor: sessionMonitor
@@ -683,12 +704,19 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
         interactionModel.isPetDragging
     }
 
+    /// 穿透态指针探测是否在排（T32）
+    var isPointerProbeActiveForTesting: Bool {
+        pointerProbeToken != nil
+    }
+
     var windowAlphaForTesting: CGFloat? {
         window?.alphaValue
     }
 
     func applyEnergyModeForTesting(_ mode: EnergyMode) {
+        let previousEnergyMode = currentEnergyMode
         currentEnergyMode = mode
+        syncPointerProbeToEnergyMode(previous: previousEnergyMode)
         updateQuietBackgroundWindowOpacity(animated: false)
     }
 
@@ -727,6 +755,7 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
         bubbleHoverGraceWorkItem = nil
         cancelPetHoverActivation()
         cancelHoverLeaveCollapse()
+        cancelPointerProbe()
         isPetHovered = false
         floatingSettingsHintDismissWorkItem?.cancel()
         floatingSettingsHintDismissWorkItem = nil
@@ -744,6 +773,8 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // 窗口要关了：穿透态探测没有继续的理由（T32）
+        cancelPointerProbe()
         onClose()
         return false
     }
@@ -829,7 +860,9 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
             .receive(on: DispatchQueue.main)
             .sink { [weak self] mode in
                 guard let self else { return }
+                let previousEnergyMode = self.currentEnergyMode
                 self.currentEnergyMode = mode
+                self.syncPointerProbeToEnergyMode(previous: previousEnergyMode)
                 self.updateQuietBackgroundWindowOpacity(animated: true)
             }
             .store(in: &cancellables)
@@ -918,12 +951,15 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
             .store(in: &cancellables)
     }
 
-    private func handlePointerLocationUpdate(_ location: CGPoint) {
+    private func handlePointerLocationUpdate(
+        _ location: CGPoint,
+        trigger: MouseRoutingTrigger = .state
+    ) {
         pointerLocation = location
         updatePetHoverFromPointerLocation(location)
         updateAutoPanelReadiness(pointerLocation: location)
         updateHoverLeaveCollapse(pointerLocation: location)
-        refreshMouseRouting()
+        refreshMouseRouting(trigger: trigger)
     }
 
     /// 几何兜底：指针已离开宠物可见形象时按「未悬停」处理
@@ -1023,23 +1059,35 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
     ///
     /// 失败开放：拿不到指针位置时保持现状（始终接受鼠标），面板绝不
     /// 会因此点不动。
-    private func refreshMouseRouting() {
+    ///
+    /// T32：这里同时是穿透态指针探测的唯一接线点。窗口处于穿透态就
+    /// 保证有一个探测 tick 在排（自续约）；离开穿透态、窗口不可见，或
+    /// 走下面的早返回分支，都把探测撤掉。
+    ///
+    /// - Parameter trigger: 本次判定的触发源，只用于穿透翻转日志。
+    private func refreshMouseRouting(trigger: MouseRoutingTrigger = .state) {
         guard let window else { return }
-        guard window.isVisible else { return }
+        guard window.isVisible else {
+            cancelPointerProbe()
+            return
+        }
 
         if isInteractionSuppressed {
-            window.ignoresMouseEvents = true
+            setWindowIgnoresMouseEvents(true, trigger: trigger, pointerLocation: pointerLocation)
+            cancelPointerProbe()
             return
         }
 
         // 拖拽期间必须保持可交互，否则宠物拖不动
         if interactionModel.isPetDragging {
-            window.ignoresMouseEvents = false
+            setWindowIgnoresMouseEvents(false, trigger: trigger, pointerLocation: pointerLocation)
+            cancelPointerProbe()
             return
         }
 
         guard let pointerLocation else {
-            window.ignoresMouseEvents = false
+            setWindowIgnoresMouseEvents(false, trigger: trigger, pointerLocation: nil)
+            cancelPointerProbe()
             return
         }
 
@@ -1049,7 +1097,34 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
             bubbleRect: screenBubbleFrame(for: window),
             bubbleInteractive: isBubbleInteractive
         )
-        window.ignoresMouseEvents = !acceptsMouse
+        setWindowIgnoresMouseEvents(!acceptsMouse, trigger: trigger, pointerLocation: pointerLocation)
+
+        // T32 F2：系统休眠（屏幕睡了）期间不排探测 tick，在排的也撤掉
+        if window.ignoresMouseEvents, currentEnergyMode != .systemSuspended {
+            schedulePointerProbe()
+        } else {
+            cancelPointerProbe()
+        }
+    }
+
+    /// 窗口穿透状态的唯一写入口：值变了才写窗口、才记日志
+    ///
+    /// T32 起穿透态下每 50ms 就会重新判定一次。同一个值反复写窗口既
+    /// 没有意义，也会每秒 20 次无谓地惊动窗口服务器；翻转日志同理，
+    /// 只在值真正变化时记。
+    private func setWindowIgnoresMouseEvents(
+        _ ignoresMouseEvents: Bool,
+        trigger: MouseRoutingTrigger,
+        pointerLocation: CGPoint?
+    ) {
+        guard let window, window.ignoresMouseEvents != ignoresMouseEvents else { return }
+        window.ignoresMouseEvents = ignoresMouseEvents
+        recordMouseRoutingFlip(
+            ignoresMouseEvents: ignoresMouseEvents,
+            trigger: trigger,
+            pointerLocation: pointerLocation,
+            window: window
+        )
     }
 
     /// 面板当前是否接受点击
@@ -1077,6 +1152,146 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
         let metrics = DetachedIslandPanelMetrics.petMetrics()
         let inset = max(0, (metrics.petHitFrame - metrics.petVisualFrame) / 2)
         return hitFrame.insetBy(dx: inset, dy: inset)
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // MARK: - T32 穿透态指针探测
+    //
+    // 窗口一旦进入穿透态就收不到本地鼠标事件，指针位置只能靠全局
+    // mouseMoved 流刷新；而前台 App（终端、游戏）不投递 mouseMoved 时
+    // 这条流会被饿死，缓存位置永远停在远处——气泡收起后宠物就再也
+    // 点不动。穿透态下改为每 50ms 自己读一次实时指针位置，走同一条
+    // handlePointerLocationUpdate 链路重新判定；离开穿透态即停。
+    // ══════════════════════════════════════════════════════════════
+
+    /// 排一个探测 tick；已经有在排的就不重复排
+    ///
+    /// 两档间隔（T32 F1）：进入穿透态后的头 2 秒走快档，之后降到慢档。
+    /// 用 tick 计数而不是读时钟：时间只来自已注入的调度器，测试才能用
+    /// 手动时钟确定性地验证两档。
+    private func schedulePointerProbe() {
+        guard pointerProbeToken == nil else { return }
+        // T32 F2：系统休眠 = 屏幕睡了没人悬停，不排 tick。
+        // 离开休眠时由 refreshMouseRouting 重新起步。
+        guard currentEnergyMode != .systemSuspended else { return }
+
+        pointerProbeToken = delayedWorkScheduler.schedule(
+            after: pointerProbeInterval
+        ) { [weak self] in
+            guard let self else { return }
+            self.pointerProbeToken = nil
+            self.pointerProbeTickCount += 1
+            self.performPointerProbe()
+        }
+    }
+
+    /// 下一个 tick 该用的间隔：快档窗口内 50ms，之后 100ms
+    private var pointerProbeInterval: TimeInterval {
+        pointerProbeTickCount < pointerProbeFastTickLimit
+            ? pointerProbeFastInterval
+            : pointerProbeIdleInterval
+    }
+
+    /// 快档窗口能容纳的 tick 数
+    private var pointerProbeFastTickLimit: Int {
+        Int((pointerProbeFastWindow / pointerProbeFastInterval).rounded())
+    }
+
+    /// 探测 tick：读到实时位置就沿指针流的同一条链路重新判定；读不到
+    /// （nil）就按缓存位置重新接线。续不续约统一由 refreshMouseRouting
+    /// 末尾决定，这里不另立判断。
+    private func performPointerProbe() {
+        if let location = livePointerLocation() {
+            handlePointerLocationUpdate(location, trigger: .probe)
+        } else {
+            refreshMouseRouting(trigger: .probe)
+        }
+    }
+
+    private func cancelPointerProbe() {
+        pointerProbeToken?.cancel()
+        pointerProbeToken = nil
+        // 下一轮探测从快档重新起步
+        pointerProbeTickCount = 0
+    }
+
+    /// 能量模式变化后同步穿透态探测（T32 F2）
+    ///
+    /// 只在跨过「系统休眠」边界时动手：进入休眠 → refreshMouseRouting 会
+    /// 撤掉在排的 tick；离开休眠 → 重新判定一次，探测从头起步。其余模式
+    /// （active / idleVisible / quietBackground / wakeGrace）不影响探测。
+    private func syncPointerProbeToEnergyMode(previous: EnergyMode) {
+        guard previous == .systemSuspended || currentEnergyMode == .systemSuspended else { return }
+        refreshMouseRouting()
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // MARK: - T32 穿透翻转日志
+    //
+    // 悬浮胶囊「点不动」的故障只留下结果、不留下过程。每次翻转记一行，
+    // 事后从日志就能看出窗口最后一次是因什么翻成穿透的、之后有没有被
+    // 探测翻回来。
+    //
+    // 写 focus-debug.log（与跳转失败诊断同一个文件）：统一日志的
+    // info / debug 级别不落盘，事后取证拿不到。落盘是 actor 上的磁盘
+    // IO，用 Task 包一层，不占主线程，探测 tick 路径上也不 await。
+    // ══════════════════════════════════════════════════════════════
+
+    /// 鼠标路由判定的触发源
+    private enum MouseRoutingTrigger {
+        /// 状态变化：气泡出现 / 收起、指针流更新、窗口尺寸变化、交互抑制……
+        case state
+        /// 穿透态指针探测
+        case probe
+
+        /// 日志里的取值
+        var logValue: String {
+            switch self {
+            case .state: return "state"
+            case .probe: return "probe"
+            }
+        }
+    }
+
+    /// 记一行穿透翻转日志；只在 setWindowIgnoresMouseEvents 里值变化时被调
+    private func recordMouseRoutingFlip(
+        ignoresMouseEvents: Bool,
+        trigger: MouseRoutingTrigger,
+        pointerLocation: CGPoint?,
+        window: NSWindow
+    ) {
+        let message = Self.mouseRoutingLogMessage(
+            ignoresMouseEvents: ignoresMouseEvents,
+            trigger: trigger.logValue,
+            pointerLocation: pointerLocation,
+            petVisibleRect: screenPetVisibleFrame(for: window),
+            bubbleRect: screenBubbleFrame(for: window),
+            bubbleInteractive: isBubbleInteractive
+        )
+        Task {
+            await FocusDiagnosticsStore.shared.record(message)
+        }
+    }
+
+    /// 翻转日志的正文
+    ///
+    ///     mouse-routing ignores=<true|false> trigger=<state|probe> pointer=<x,y>
+    ///       petVisible=<bool> bubbleInteractive=<bool> bubbleContains=<bool>
+    ///
+    /// 指针位置取整到 pt；没有指针位置时写 nil，三个几何判定均为 false。
+    /// 没有面板时 bubbleRect 是 null 矩形，contains 恒为 false。
+    private static func mouseRoutingLogMessage(
+        ignoresMouseEvents: Bool,
+        trigger: String,
+        pointerLocation: CGPoint?,
+        petVisibleRect: CGRect,
+        bubbleRect: CGRect,
+        bubbleInteractive: Bool
+    ) -> String {
+        let pointer = pointerLocation.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? "nil"
+        let petVisible = pointerLocation.map { petVisibleRect.contains($0) } ?? false
+        let bubbleContains = pointerLocation.map { bubbleRect.contains($0) } ?? false
+        return "mouse-routing ignores=\(ignoresMouseEvents) trigger=\(trigger) pointer=\(pointer) petVisible=\(petVisible) bubbleInteractive=\(bubbleInteractive) bubbleContains=\(bubbleContains)"
     }
 
     private func scheduleWindowSizeUpdate() {
@@ -1364,7 +1579,9 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
     private func suppressInteraction() {
         cancelInteractionActivation()
         isInteractionSuppressed = true
-        window?.ignoresMouseEvents = true
+        setWindowIgnoresMouseEvents(true, trigger: .state, pointerLocation: pointerLocation)
+        // 抑制期间窗口完全不接受鼠标：穿透态探测没有继续的理由
+        cancelPointerProbe()
     }
 
     private func cancelInteractionActivation() {
@@ -1906,6 +2123,12 @@ final class DetachedIslandWindowController: NSWindowController, NSWindowDelegate
     // 弹出前复查气泡仍隐藏且存在可展示内容（活动会话/待处理通知）。
     // ══════════════════════════════════════════════════════════════
     private func handlePetHoverChanged(_ isHovering: Bool) {
+        // ── T32：同态重入直接忽略 ──────────────────────────────────
+        // T30 起宠物上的悬停走 onContinuousHover：指针在可见形象内每移动
+        // 一下都会以 true 重入。不去重的话 0.6s 驻留会被一路重排，指针
+        // 只要还在动预览就永远弹不出来（T30 之前的 onHover 只在进入时
+        // 触发一次）。
+        guard isHovering != isPetHovered else { return }
         isPetHovered = isHovering
         guard isHovering else {
             cancelPetHoverActivation()
