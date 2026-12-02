@@ -1,17 +1,16 @@
 name: Unsigned CI build
 
 # 构建通道：用 GitHub 托管的 macOS 机器编译、跑单测、出未签名包。
-# 推送到 main 或 ci/* 分支时自动运行，也可在 Actions 页面手动触发；
+# 只手动触发：Actions 页面的 Run workflow，或 `gh workflow run ci-unsigned.yml --ref <分支>`。
+# 推送到 main 不会自动构建；发版时由用户选用这个通道（release-github 技能）还是开发构建机（release 技能）。
 # 不碰 v* tag 触发的正式发布工作流。
 on:
-  push:
-    branches: ["main", "ci/**"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# 同一分支只保留最新一次运行：连续推送时自动取消被顶替的那次
+# 同一分支只保留最新一次运行：连续触发时自动取消被顶替的那次
 concurrency:
   group: ci-unsigned-${{ github.ref }}
   cancel-in-progress: true
@@ -38,9 +37,12 @@ jobs:
             --skip IslandBridgeE2ETests \
             --skip SocketServerTests \
             2>&1 | tee bridge-tests.log | tail -n 30
+      # 测试步骤失败时把失败清单与断言原文打到日志里：
+      # xcodebuild 的标准输出只有用例名，断言原文只在 xcresult 里；tail 窗口里往往全是通过的用例行。
       - name: Targeted unit tests (T32 and neighbours)
         run: |
           set -o pipefail
+          status=0
           xcodebuild test -project PingIsland.xcodeproj -scheme PingIsland -configuration Debug CODE_SIGNING_ALLOWED=NO \
             -only-testing:PingIslandTests/AgentUsageStoreSaveDebounceTests \
             -only-testing:PingIslandTests/DetachedIslandWindowControllerTests \
@@ -48,13 +50,27 @@ jobs:
             -only-testing:PingIslandTests/DetachedIslandPetHoverTriggerTests \
             -only-testing:PingIslandTests/IslandTextFieldTests \
             -only-testing:PingIslandTests/ChatInputAutoFocusPolicyTests \
-            2>&1 | tee targeted-tests.log | tail -n 60
+            2>&1 | tee targeted-tests.log | tail -n 60 || status=$?
+          if [ "$status" -ne 0 ]; then
+            grep -a -n -A 40 "Failing tests:" targeted-tests.log || true
+            result=$(ls -td "$HOME"/Library/Developer/Xcode/DerivedData/PingIsland-*/Logs/Test/*.xcresult 2>/dev/null | head -n 1)
+            [ -n "$result" ] && xcrun xcresulttool get test-results summary --path "$result" 2>/dev/null | head -c 12000 || true
+          fi
+          exit "$status"
       - name: Full app unit tests
         run: |
           set -o pipefail
+          status=0
           xcodebuild test -project PingIsland.xcodeproj -scheme PingIsland -configuration Debug CODE_SIGNING_ALLOWED=NO \
             -only-testing:PingIslandTests \
-            2>&1 | tee full-tests.log | tail -n 60
+            2>&1 | tee full-tests.log | tail -n 60 || status=$?
+          if [ "$status" -ne 0 ]; then
+            grep -a -n -A 80 "Failing tests:" full-tests.log || true
+            grep -a -n " failed on " full-tests.log || true
+            result=$(ls -td "$HOME"/Library/Developer/Xcode/DerivedData/PingIsland-*/Logs/Test/*.xcresult 2>/dev/null | head -n 1)
+            [ -n "$result" ] && xcrun xcresulttool get test-results summary --path "$result" 2>/dev/null | head -c 12000 || true
+          fi
+          exit "$status"
       - name: Package unsigned DMG
         run: |
           ./scripts/package-unsigned.sh 2>&1 | tee package.log | tail -n 30

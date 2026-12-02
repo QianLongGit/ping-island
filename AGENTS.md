@@ -193,7 +193,7 @@ This file is a routing layer for coding agents working in this repo. Keep it sho
   - `./scripts/create-release.sh`
   - `./scripts/generate-keys.sh`
   - GitHub Actions: `.github/workflows/release-packages.yml` imports a Developer ID certificate from repository secrets, notarizes the exported app, publishes signed `dmg` / `zip` assets plus a zipped Linux `PingIslandBridge` remote-agent payload to the matching GitHub Release for a `v*` tag or manual dispatch, and should treat the DMG as the primary manual-install artifact
-  - GitHub Actions (unsigned, no secrets): `.github/workflows/ci-unsigned.yml` runs on every push to `main` and `ci/**` branches plus manual dispatch, on a GitHub-hosted macOS runner. It runs the bridge `swift test` (skipping the E2E and socket suites, same as `pr-checks.yml`), the targeted and full `PingIslandTests`, then `./scripts/package-unsigned.sh`; it uploads `releases/unsigned/*` and the logs as the `ping-island-unsigned-ci` artifact (3-day retention) and writes a test-count summary. It never publishes a release on its own: that is the job of the `/release` skill (`.claude/skills/release/SKILL.md`), which reuses this run's artifact for the commit it tags, then tags and uploads.
+  - GitHub Actions (unsigned, no secrets): `.github/workflows/ci-unsigned.yml` runs on manual dispatch only (`gh workflow run ci-unsigned.yml --ref <branch>`); pushing to `main` does not build. On a GitHub-hosted macOS runner it runs the bridge `swift test` (skipping the E2E and socket suites, same as `pr-checks.yml`), the targeted and full `PingIslandTests`, then `./scripts/package-unsigned.sh`; it uploads `releases/unsigned/*` and the logs as the `ping-island-unsigned-ci` artifact (3-day retention) and writes a test-count summary. It never publishes a release on its own. Publishing goes through one of two skills, chosen per release by the user: `/release` (`.claude/skills/release/SKILL.md`) builds on the developer's own Mac build machine; `/release-github` (`.claude/skills/release-github/SKILL.md`) dispatches this workflow and reuses its artifact for the commit it tags, then tags and uploads.
 - Release scripts assume local signing and notarization tooling. They may modify `build/`, `releases/`, and `.sparkle-keys/`.
 
 ## Working Rules
@@ -202,6 +202,7 @@ This file is a routing layer for coding agents working in this repo. Keep it sho
 - Prefer narrow edits. This repo currently has active changes in UI and session-flow files.
 - Treat documentation upkeep as part of the change, not follow-up work.
 - When writing or updating tests, do not use the user's local filesystem paths as example values; prefer repo-relative, generic, or clearly synthetic paths instead.
+- In asynchronous timing tests, wait for positive preconditions by polling (about every 10 ms, with an upper bound). Use a fixed sleep only for negative assertions ("wait long enough to prove it does not happen"), and start that window only after the positive condition has been confirmed.
 - Every major feature change or refactor must review and update `AGENTS.md` plus any affected adjacent docs, tests, scripts, or inline code comments that describe the old behavior.
 - Prefer code search over guesswork:
   - `rg "process\\(" PingIsland`
