@@ -144,6 +144,9 @@ gh run watch "$RUN" -R QianLongGit/ping-island --exit-status
 gh run view "$RUN" -R QianLongGit/ping-island --json status,conclusion,headSha
 gh api repos/QianLongGit/ping-island/actions/runs/"$RUN"/jobs \
   --jq '.jobs[].steps[] | .name + " → " + .conclusion'
+
+# 测试计数：运行日志的 Test summary 步骤会打印，不必等产物下载（产物下载经代理可能要 15 分钟）
+gh run view "$RUN" -R QianLongGit/ping-island --log | grep -a -o -E 'tests\.log`: passed=[0-9]+ failed=[0-9]+ skipped=[0-9]+'
 ```
 
 - 结论是 cancelled：同一个分支上又触发了一次新的运行，后来的会顶掉先前的。回到 ② 看最新那条是不是要发的 SHA。
@@ -208,8 +211,9 @@ diff <(unzip -Z1 ~/pi-release-assets/PingIsland-${PREV#v}-release-unsigned.zip |
      <(unzip -Z1 "$APP/PingIsland-$VER-release-unsigned.zip" | sort)
 
 # ⑤ 测试数：记下来，写进发布说明
-grep -a -c -E "^Test case '[^']+' passed on " full-tests.log                        # App 单测；同一写法数 failed / skipped
-grep -a -E "Test run with|Executed [0-9]+ tests" bridge-tests.log | tail -n 2       # bridge 测试（旧运行的产物里可能没有这个日志）
+#    按用例名结尾的 ()' 数，不锚定行首：并行测试的输出偶发把一行的开头截掉，锚定行首会少算
+grep -a -c -E "\(\)' passed on " full-tests.log                                # App 单测；把 passed 换成 failed / skipped 再数两次
+grep -a -E "Test run with|Executed [0-9]+ tests" bridge-tests.log | tail -n 2   # bridge 测试（旧运行的产物里可能没有这个日志）
 
 # ⑥ 完整性的第二道核对：本机摘要 = CI 出包步骤打印的摘要（下载经代理出过假成功）
 diff <(cd ~/pi-ci/"$RUN"/releases/unsigned && shasum -a 256 PingIsland-*.dmg PingIsland-*.zip | LC_ALL=C sort) \
@@ -473,7 +477,7 @@ Mac 侧可选的防回退 override：`~/.ping-island/custom-bridges/PingIslandBr
 | 11 | 用户装了新 DMG 但新环境变量不生效 | 原因没查明。代码上每次启动都会按当前模板重建受管条目（`HookInstaller.installIfNeeded` → `updateHooks`），真机没验证过 | hook 模板变了就提醒重装（第 7、11 步） |
 | 12 | 冒烟时 bridge 报 `BridgeError error 0`、listener 零连接 | 缺 `--source <provider>` 参数（error 0 = invalidArguments，非连接错误） | 冒烟脚本已带 `--source claude`（第 9 步） |
 | 13 | CI 产物里查标记串 0 命中，以为修复没进包 | 查的是 `Contents/MacOS/Ping Island`——几十 KB 的壳；App 代码在 `Ping Island.debug.dylib` | 到 `Ping Island.debug.dylib` 里查（第 4 步） |
-| 14 | CI 日志里找不到 `Executed N tests` | Xcode 26 的 xcodebuild 输出格式变了 | 数 `Test case '…' passed on` 行（第 4 步） |
+| 14 | CI 日志里找不到 `Executed N tests` | Xcode 26 的 xcodebuild 输出格式变了 | 数 `…()' passed on` 行，不锚定行首（第 3、4 步） |
 | 15 | tag 推上去后 `release-packages.yml` 是红的 | 上游的正式发布工作流依赖签名 secrets，本仓库没有 | 历次版本都如此，忽略；人工上传的 6 个资产才是发布内容 |
 | 16 | `gh release view --json isLatest` 报 Unknown JSON field | 没有这个字段 | 用 `gh api repos/QianLongGit/ping-island/releases/latest --jq .tag_name`（第 9 步） |
 | 17 | Actions 产物下载极慢 | 经代理到 Actions 产物存储只有约 35KB/s | CI 一结束就接着下，放后台，同时做第 5 步；Releases 的 CDN 快得多 |

@@ -76,7 +76,7 @@ jobs:
           ./scripts/package-unsigned.sh 2>&1 | tee package.log | tail -n 30
           ls -la releases/unsigned
           shasum -a 256 releases/unsigned/*
-      # 把测试计数写进运行摘要页：Xcode 26 的日志没有 Executed N tests 行，按用例行数
+      # 把测试计数写进运行摘要页，同时打进运行日志：Xcode 26 的日志没有 Executed N tests 行，按用例行数
       - name: Test summary
         if: always()
         continue-on-error: true
@@ -86,14 +86,15 @@ jobs:
             if [ -f bridge-tests.log ]; then
               echo "- \`bridge-tests.log\`: $(grep -a -E 'Test run with|Executed [0-9]+ tests' bridge-tests.log | tail -n 2 | tr '\n' ' ')"
             fi
+            # 按用例名结尾的 ()' 数，不锚定行首：并行测试的输出偶发把一行的开头截掉
             for log in targeted-tests.log full-tests.log; do
               [ -f "$log" ] || continue
-              passed=$(grep -a -c -E "^Test case '[^']+' passed on " "$log" || true)
-              failed=$(grep -a -c -E "^Test case '[^']+' failed on " "$log" || true)
-              skipped=$(grep -a -c -E "^Test case '[^']+' skipped on " "$log" || true)
+              passed=$(grep -a -c -E "\(\)' passed on '" "$log" || true)
+              failed=$(grep -a -c -E "\(\)' failed on '" "$log" || true)
+              skipped=$(grep -a -c -E "\(\)' skipped on '" "$log" || true)
               echo "- \`$log\`: passed=$passed failed=$failed skipped=$skipped"
             done
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
