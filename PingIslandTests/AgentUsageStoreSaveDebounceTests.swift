@@ -276,24 +276,24 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
     }
 
     /// 等第 minimumCount 次落盘发生（正向前置，轮询）；等到之后再留一个
-    /// 观察窗口（默认一个 settle 窗口），紧随其后的否定断言从这一刻开始计时
+    /// 观察窗口（不给就是默认一个 settle 窗口），紧随其后的否定断言从这一刻开始计时
     ///
     /// 轮询超时就不再空等，让断言立刻带着「实际次数 / 等了多久」报错。
     private func awaitPersist(
         atLeast minimumCount: Int,
         recorder: PersistRecorder,
-        settleNanoseconds: UInt64 = settleNanoseconds
+        settleNanoseconds: UInt64? = nil
     ) async -> WaitResult {
         let wait = await waitUntil { recorder.count >= minimumCount }
         if !wait.timedOut {
-            try? await Task.sleep(nanoseconds: settleNanoseconds)
+            try? await Task.sleep(nanoseconds: settleNanoseconds ?? self.settleNanoseconds)
         }
         return wait
     }
 
-    /// 固定睡眠一个观察窗口（默认一个 settle 窗口）：只给否定断言用，证明某件事不会发生
-    private func settle(for nanoseconds: UInt64 = settleNanoseconds) async throws {
-        try await Task.sleep(nanoseconds: nanoseconds)
+    /// 固定睡眠一个观察窗口（不给就是默认一个 settle 窗口）：只给否定断言用，证明某件事不会发生
+    private func settle(for nanoseconds: UInt64? = nil) async throws {
+        try await Task.sleep(nanoseconds: nanoseconds ?? settleNanoseconds)
     }
 
     /// 断言的失败信息：原说明 + 实际落盘次数 + 轮询等了多久
