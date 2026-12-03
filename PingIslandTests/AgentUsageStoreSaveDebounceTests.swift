@@ -52,7 +52,7 @@ private nonisolated final class PersistRecorder: @unchecked Sendable {
 }
 
 final class AgentUsageStoreSaveDebounceTests: XCTestCase {
-    /// 防抖 50ms：30 次事件必然落在同一窗口内，又不必让测试等真实 500ms
+    /// 默认防抖 50ms：不必让用例等真实的 500ms
     private let debounceNanoseconds: UInt64 = 50_000_000
     /// 验证 flushNow 时用的防抖：拉到 10 秒。负载再高防抖也不会抢在
     /// flushNow 前面到期，用例才确定地走到「有待写改动 → 立刻落盘」
@@ -62,6 +62,12 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
     private let burstDebounceNanoseconds: UInt64 = 1_000_000_000
     /// 否定断言的观察窗口：正向前置确认之后再等这么久，证明没有多写
     private let settleNanoseconds: UInt64 = 400_000_000
+    /// 验证「被取消的防抖任务不再落盘」时的观察窗口：必须盖过防抖时长，
+    /// 一个其实没被取消的任务会在防抖到期时自己醒来再写一次
+    private let cancelledSaveSettleNanoseconds: UInt64 = 2_000_000_000
+    /// 验证「落盘后清掉在途句柄」时的观察窗口：存盘任务写完还要跳回 store
+    /// 清句柄，负载高时这一跳会被拖慢，窗口比默认值留得宽
+    private let clearedHandleSettleNanoseconds: UInt64 = 1_000_000_000
     /// 轮询间隔与上限：条件成立立即返回，超时交给紧随其后的断言报错。
     /// 上限取 4 秒：突发用例的防抖本身占 1 秒，对它们相当于「该落盘的
     /// 时刻之后再留 3 秒」，与其它用例的余量一致
@@ -201,19 +207,20 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
         let recorder = PersistRecorder()
         let fileURL = try makeUsageFileURL()
         defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        // 防抖 1 秒：一个没被真正取消的防抖任务会在 1 秒后自己醒来再写一次
         let store = makeStore(
             fileURL: fileURL,
             recorder: recorder,
-            debounceNanoseconds: pendingDebounceNanoseconds
+            debounceNanoseconds: burstDebounceNanoseconds
         )
 
         await store.recordHookEvent(makeHookEvent(sessionID: "flush", toolUseID: "flush-tool"))
         await store.flushNow()
         XCTAssertEqual(recorder.count, 1, "flushNow 必须先把待写改动落盘一次")
 
-        // 否定断言：从 flushNow 返回开始留一个 settle 窗口。被取消的任务在
-        // 取消那一刻就会醒来，要写早就写了，窗口不必覆盖防抖时长本身。
-        try await settle()
+        // 否定断言：从 flushNow 返回起等满一个盖过防抖时长的窗口。漏掉 cancel、
+        // 或者取消不再打断等待的回归，都会在防抖到期时多写一次，落在这个窗口里
+        try await settle(for: cancelledSaveSettleNanoseconds)
         XCTAssertEqual(recorder.count, 1, "flushNow 之后，被取消的防抖任务不得再次落盘")
     }
 
@@ -227,10 +234,12 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
 
         await store.recordHookEvent(makeHookEvent(sessionID: "settled", toolUseID: "settled-tool"))
 
-        // 正向前置：防抖存盘落盘（轮询）；否定断言：之后一个 settle 窗口里没有第二次。
-        // 这个窗口放在 flushNow 之前还有一层必要：存盘任务写完之后要再跳回
-        // store 清在途句柄，一看到落盘就立刻 flushNow 会撞上这几微秒。
-        let wait = await awaitPersist(atLeast: 1, recorder: recorder)
+        // 正向前置：防抖存盘落盘（轮询）；否定断言：之后一个放宽的观察窗口里没有第二次。
+        // 窗口放在 flushNow 之前还有一层必要：存盘任务写完之后要再跳回 store
+        // 清在途句柄，一看到落盘就立刻 flushNow 会撞上这几微秒。
+        let wait = await awaitPersist(
+            atLeast: 1, recorder: recorder, settleNanoseconds: clearedHandleSettleNanoseconds
+        )
         XCTAssertEqual(
             recorder.count, 1,
             describe("防抖到期后落盘一次", recorder: recorder, wait: wait)
@@ -260,16 +269,21 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
                 timedOut = true
                 break
             }
-            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+            // 用例任务被取消时立即退出：取消之后 sleep 会立刻返回，不退出就会空转到超时
+            do { try await Task.sleep(nanoseconds: pollIntervalNanoseconds) } catch { break }
         }
         return WaitResult(elapsed: Date().timeIntervalSince(startedAt), timedOut: timedOut)
     }
 
     /// 等第 minimumCount 次落盘发生（正向前置，轮询）；等到之后再留一个
-    /// settle 窗口，紧随其后的否定断言从这一刻开始计时
+    /// 观察窗口（默认一个 settle 窗口），紧随其后的否定断言从这一刻开始计时
     ///
     /// 轮询超时就不再空等，让断言立刻带着「实际次数 / 等了多久」报错。
-    private func awaitPersist(atLeast minimumCount: Int, recorder: PersistRecorder) async -> WaitResult {
+    private func awaitPersist(
+        atLeast minimumCount: Int,
+        recorder: PersistRecorder,
+        settleNanoseconds: UInt64 = settleNanoseconds
+    ) async -> WaitResult {
         let wait = await waitUntil { recorder.count >= minimumCount }
         if !wait.timedOut {
             try? await Task.sleep(nanoseconds: settleNanoseconds)
@@ -277,9 +291,9 @@ final class AgentUsageStoreSaveDebounceTests: XCTestCase {
         return wait
     }
 
-    /// 固定睡眠一个 settle 窗口：只给否定断言用（证明某件事不会发生）
-    private func settle() async throws {
-        try await Task.sleep(nanoseconds: settleNanoseconds)
+    /// 固定睡眠一个观察窗口（默认一个 settle 窗口）：只给否定断言用，证明某件事不会发生
+    private func settle(for nanoseconds: UInt64 = settleNanoseconds) async throws {
+        try await Task.sleep(nanoseconds: nanoseconds)
     }
 
     /// 断言的失败信息：原说明 + 实际落盘次数 + 轮询等了多久
